@@ -41,8 +41,8 @@ type toolName struct {
 
 const (
 	probeTimeout = 250 * time.Millisecond
-	pollInterval = 250 * time.Millisecond
-	startTimeout = 10 * time.Second
+	pollInterval = 100 * time.Millisecond
+	startTimeout = 8 * time.Second
 	stopTimeout  = 6 * time.Second
 )
 

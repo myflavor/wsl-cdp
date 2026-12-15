@@ -160,7 +160,7 @@ func serve(cfg config) error {
 		}()
 		log.Printf("edge started (pid %d, port %d, data-dir %s)", edgeCmd.Process.Pid, cfg.port, cfg.dataDir)
 
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(8 * time.Second)
 		for !probeLocal(cfg.port) {
 			select {
 			case <-edgeDone:
@@ -173,7 +173,7 @@ func serve(cfg config) error {
 				lock.release()
 				return fmt.Errorf("timeout waiting for Edge CDP on 127.0.0.1:%d", cfg.port)
 			}
-			time.Sleep(250 * time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
 		}
 	} else {
 		log.Printf("edge already listening on 127.0.0.1:%d; forwarding only", cfg.port)
