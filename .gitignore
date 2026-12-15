@@ -1,0 +1,10 @@
+# Build output
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go workspace files
+go.work
+go.work.sum
