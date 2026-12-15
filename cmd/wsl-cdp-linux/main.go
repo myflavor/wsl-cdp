@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,10 +41,10 @@ type toolName struct {
 }
 
 const (
-	probeTimeout = 250 * time.Millisecond
+	probeTimeout = 200 * time.Millisecond
 	pollInterval = 100 * time.Millisecond
 	startTimeout = 8 * time.Second
-	stopTimeout  = 6 * time.Second
+	stopTimeout  = 5 * time.Second
 )
 
 const (
@@ -219,23 +220,35 @@ func parseGatewayRoutes(r io.Reader) (string, error) {
 	return "", errors.New("no default gateway found in /proc/net/route")
 }
 
-func probeClient() *http.Client {
-	return &http.Client{
-		Timeout:   probeTimeout,
-		Transport: &http.Transport{DisableKeepAlives: true},
-	}
+var cdpProbeClient = &http.Client{
+	Transport: &http.Transport{DisableKeepAlives: true},
 }
 
-var cdpProbeClient = probeClient()
-
 func isCDPReady(cdpURL string) bool {
-	resp, err := cdpProbeClient.Get(cdpURL + "/json/version")
+	return isCDPReadyWithin(cdpURL, probeTimeout)
+}
+
+func isCDPReadyWithin(cdpURL string, timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cdpURL+"/json/version", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := cdpProbeClient.Do(req)
 	if err != nil {
 		return false
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode == http.StatusOK
+}
+
+func clampDuration(d, limit time.Duration) time.Duration {
+	if d > limit {
+		return limit
+	}
+	return d
 }
 
 func (b *bridge) writeLine(line []byte) error {
@@ -284,7 +297,7 @@ func (b *bridge) helperArgs(cmd string) []string {
 	return args
 }
 
-func (b *bridge) launchAndWaitLocked() error {
+func (b *bridge) launchAndWaitLocked(deadline time.Time) error {
 	info, err := os.Stat(b.winExe)
 	if err != nil {
 		return fmt.Errorf("Windows helper %s not found: %w", b.winExe, err)
@@ -302,9 +315,23 @@ func (b *bridge) launchAndWaitLocked() error {
 	go func() {
 		helperDone <- cmd.Wait()
 	}()
-	deadline := time.Now().Add(startTimeout)
+
 	for {
-		if isCDPReady(b.cdpURL) {
+		if helperDone != nil {
+			select {
+			case err := <-helperDone:
+				helperDone = nil
+				if err != nil {
+					return fmt.Errorf("helper exited before CDP became ready: %v", err)
+				}
+			default:
+			}
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("timeout waiting %s for Edge CDP at %s", startTimeout, b.cdpURL)
+		}
+		if isCDPReadyWithin(b.cdpURL, clampDuration(probeTimeout, remaining)) {
 			return nil
 		}
 		if helperDone != nil {
@@ -317,42 +344,60 @@ func (b *bridge) launchAndWaitLocked() error {
 			default:
 			}
 		}
-		if time.Now().After(deadline) {
+		remaining = time.Until(deadline)
+		if remaining <= 0 {
 			return fmt.Errorf("timeout waiting %s for Edge CDP at %s", startTimeout, b.cdpURL)
 		}
-		time.Sleep(pollInterval)
+		time.Sleep(clampDuration(pollInterval, remaining))
 	}
+}
+
+func (b *bridge) ensureBrowserLocked() error {
+	deadline := time.Now().Add(startTimeout)
+	if isCDPReadyWithin(b.cdpURL, clampDuration(probeTimeout, time.Until(deadline))) {
+		return nil
+	}
+	return b.launchAndWaitLocked(deadline)
 }
 
 func (b *bridge) ensureBrowser() error {
 	b.lifeMu.Lock()
 	defer b.lifeMu.Unlock()
-	if isCDPReady(b.cdpURL) {
-		return nil
-	}
-	return b.launchAndWaitLocked()
+	return b.ensureBrowserLocked()
 }
 
 func (b *bridge) stopBrowser() error {
+	deadline := time.Now().Add(stopTimeout)
 	if _, err := os.Stat(b.winExe); err != nil {
-		if !isCDPReady(b.cdpURL) {
+		if !isCDPReadyWithin(b.cdpURL, clampDuration(probeTimeout, time.Until(deadline))) {
 			return nil
 		}
 		return fmt.Errorf("Windows helper %s not found: %w", b.winExe, err)
 	}
-	cmd := exec.Command(b.winExe, b.helperArgs("stop")...)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, b.winExe, b.helperArgs("stop")...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("helper stop timed out after %s", stopTimeout)
+		}
 		return fmt.Errorf("helper stop failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	deadline := time.Now().Add(stopTimeout)
-	for isCDPReady(b.cdpURL) {
-		if time.Now().After(deadline) {
-			return fmt.Errorf("browser still reachable at %s after stop", b.cdpURL)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("browser still reachable at %s after %s stop timeout", b.cdpURL, stopTimeout)
 		}
-		time.Sleep(pollInterval)
+		if !isCDPReadyWithin(b.cdpURL, clampDuration(probeTimeout, remaining)) {
+			return nil
+		}
+		remaining = time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("browser still reachable at %s after %s stop timeout", b.cdpURL, stopTimeout)
+		}
+		time.Sleep(clampDuration(pollInterval, remaining))
 	}
-	return nil
 }
 
 func (b *bridge) statusText() string {
@@ -368,12 +413,7 @@ func (b *bridge) handleLifecycleCall(id json.RawMessage, name string) {
 		b.respondToolResult(id, b.statusText(), false)
 	case lifecycleStart:
 		b.lifeMu.Lock()
-		if isCDPReady(b.cdpURL) {
-			b.lifeMu.Unlock()
-			b.respondToolResult(id, b.statusText(), false)
-			return
-		}
-		err := b.launchAndWaitLocked()
+		err := b.ensureBrowserLocked()
 		b.lifeMu.Unlock()
 		if err != nil {
 			b.respondToolResult(id, fmt.Sprintf("Failed to start browser: %v", err), true)

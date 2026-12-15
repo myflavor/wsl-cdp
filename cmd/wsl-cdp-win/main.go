@@ -280,7 +280,7 @@ func killEdge(cfg config) error {
 	if err != nil {
 		return fmt.Errorf("enumerate msedge processes: %w", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for probeLocal(cfg.port) {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("edge still listening after stop (matched %d processes)", matched)
