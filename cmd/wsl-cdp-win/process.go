@@ -63,13 +63,17 @@ func terminateEdgeProcesses(dataDir string) (int, error) {
 	needle := strings.ToLower(dataDir)
 	matched := 0
 	for {
-		name := syscall.UTF16ToString(entry.ExeFile[:])
-		if strings.EqualFold(name, "msedge.exe") {
-			if cmdline, err := queryCommandLine(entry.ProcessID); err == nil &&
-				strings.Contains(strings.ToLower(cmdline), needle) {
-				if terminateProcess(entry.ProcessID) {
-					matched++
+		if isMsEdgeProcess(entry.ExeFile[:]) {
+			handle, _, _ := procOpenProcess.Call(
+				processQueryLimitedInformation|processTerminate, 0, uintptr(entry.ProcessID))
+			if handle != 0 {
+				if cmdline, err := queryCommandLine(handle); err == nil &&
+					strings.Contains(strings.ToLower(cmdline), needle) {
+					if r, _, _ := procTerminateProcess.Call(handle, 1); r != 0 {
+						matched++
+					}
 				}
+				procCloseHandle.Call(handle)
 			}
 		}
 		ok, _, _ = procProcess32NextW.Call(snap, uintptr(unsafe.Pointer(&entry)))
@@ -80,22 +84,33 @@ func terminateEdgeProcesses(dataDir string) (int, error) {
 	return matched, nil
 }
 
-func queryCommandLine(pid uint32) (string, error) {
-	h, _, err := procOpenProcess.Call(processQueryLimitedInformation, 0, uintptr(pid))
-	if h == 0 {
-		return "", err
+func isMsEdgeProcess(exe []uint16) bool {
+	const name = "msedge.exe"
+	if len(exe) <= len(name) || exe[len(name)] != 0 {
+		return false
 	}
-	defer procCloseHandle.Call(h)
+	for i := 0; i < len(name); i++ {
+		c := exe[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != uint16(name[i]) {
+			return false
+		}
+	}
+	return true
+}
 
+func queryCommandLine(handle uintptr) (string, error) {
 	var needed uint32
 	status, _, _ := procNtQueryInformationProcess.Call(
-		h, processCommandLineInformation, 0, 0, uintptr(unsafe.Pointer(&needed)))
+		handle, processCommandLineInformation, 0, 0, uintptr(unsafe.Pointer(&needed)))
 	if uint32(status) != statusInfoLengthMismatch || needed == 0 {
 		needed = 4096
 	}
 	buf := make([]uint16, (needed+32)/2)
 	status, _, _ = procNtQueryInformationProcess.Call(
-		h,
+		handle,
 		processCommandLineInformation,
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(len(buf)*2),
@@ -109,14 +124,4 @@ func queryCommandLine(pid uint32) (string, error) {
 		return "", nil
 	}
 	return syscall.UTF16ToString(unsafe.Slice(us.Buffer, int(us.Length)/2)), nil
-}
-
-func terminateProcess(pid uint32) bool {
-	h, _, _ := procOpenProcess.Call(processTerminate, 0, uintptr(pid))
-	if h == 0 {
-		return false
-	}
-	defer procCloseHandle.Call(h)
-	r, _, _ := procTerminateProcess.Call(h, 1)
-	return r != 0
 }

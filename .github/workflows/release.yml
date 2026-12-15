@@ -66,9 +66,6 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Show artifacts
-        run: ls -la dist/
-
       # Wipe any pre-existing release for this tag (e.g. when re-releasing the
       # same version) so stale assets don't linger alongside the new binaries.
       - name: Delete existing release (if any)
@@ -80,8 +77,6 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/wsl-cdp-linux-amd64
-            dist/wsl-cdp-windows-amd64.exe
+          files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true

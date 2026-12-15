@@ -32,11 +32,7 @@ type rpcMessage struct {
 	Error   json.RawMessage `json:"error,omitempty"`
 }
 
-type toolParams struct {
-	Name string `json:"name"`
-}
-
-type toolName struct {
+type toolRef struct {
 	Name string `json:"name"`
 }
 
@@ -53,35 +49,10 @@ const (
 	lifecycleStop   = "browser_stop"
 )
 
-var lifecycleTools = buildLifecycleTools()
-
-func buildLifecycleTools() []json.RawMessage {
-	defs := []map[string]any{
-		{
-			"name":        lifecycleStatus,
-			"description": "Check whether the Windows Edge CDP browser instance (dedicated profile %USERPROFILE%\\.wsl-cdp) is running and reachable. Does not start the browser.",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-		{
-			"name":        lifecycleStart,
-			"description": "Launch the Windows Edge CDP browser instance with the dedicated .wsl-cdp profile if it is not already running. Other browser tools also auto-start it when needed.",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-		{
-			"name":        lifecycleStop,
-			"description": "Close the Windows Edge CDP browser instance started for the .wsl-cdp profile and release the debugging port. Does not affect the user's normal Edge windows.",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-	}
-	out := make([]json.RawMessage, 0, len(defs))
-	for _, d := range defs {
-		b, err := json.Marshal(d)
-		if err != nil {
-			panic(err)
-		}
-		out = append(out, b)
-	}
-	return out
+var lifecycleTools = []json.RawMessage{
+	json.RawMessage(`{"name":"browser_status","description":"Check whether the Windows Edge CDP browser instance (dedicated profile %USERPROFILE%\\.wsl-cdp) is running and reachable. Does not start the browser.","inputSchema":{"type":"object","properties":{}}}`),
+	json.RawMessage(`{"name":"browser_start","description":"Launch the Windows Edge CDP browser instance with the dedicated .wsl-cdp profile if it is not already running. Other browser tools also auto-start it when needed.","inputSchema":{"type":"object","properties":{}}}`),
+	json.RawMessage(`{"name":"browser_stop","description":"Close the Windows Edge CDP browser instance started for the .wsl-cdp profile and release the debugging port. Does not affect the user's normal Edge windows.","inputSchema":{"type":"object","properties":{}}}`),
 }
 
 func isLifecycleTool(name string) bool {
@@ -89,6 +60,9 @@ func isLifecycleTool(name string) bool {
 }
 
 func injectLifecycleTools(raw []byte) []byte {
+	if !bytes.Contains(raw, []byte(`"tools"`)) {
+		return raw
+	}
 	var msg map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return raw
@@ -110,7 +84,7 @@ func injectLifecycleTools(raw []byte) []byte {
 		return raw
 	}
 	for _, t := range tools {
-		var n toolName
+		var n toolRef
 		if json.Unmarshal(t, &n) == nil && n.Name == lifecycleStatus {
 			return raw
 		}
@@ -244,19 +218,12 @@ func isCDPReadyWithin(cdpURL string, timeout time.Duration) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-func clampDuration(d, limit time.Duration) time.Duration {
-	if d > limit {
-		return limit
-	}
-	return d
-}
-
 func (b *bridge) writeLine(line []byte) error {
 	b.outMu.Lock()
 	defer b.outMu.Unlock()
-	buf := make([]byte, 0, len(line)+1)
-	buf = append(buf, line...)
-	buf = append(buf, '\n')
+	buf := make([]byte, len(line)+1)
+	copy(buf, line)
+	buf[len(line)] = '\n'
 	_, err := b.out.Write(buf)
 	return err
 }
@@ -316,45 +283,49 @@ func (b *bridge) launchAndWaitLocked(deadline time.Time) error {
 		helperDone <- cmd.Wait()
 	}()
 
-	for {
-		if helperDone != nil {
-			select {
-			case err := <-helperDone:
-				helperDone = nil
-				if err != nil {
-					return fmt.Errorf("helper exited before CDP became ready: %v", err)
-				}
-			default:
+	checkHelper := func() error {
+		if helperDone == nil {
+			return nil
+		}
+		select {
+		case err := <-helperDone:
+			helperDone = nil
+			if err != nil {
+				return fmt.Errorf("helper exited before CDP became ready: %v", err)
 			}
+		default:
+		}
+		return nil
+	}
+	timeoutErr := fmt.Errorf("timeout waiting %s for Edge CDP at %s", startTimeout, b.cdpURL)
+	if wait := min(pollInterval, time.Until(deadline)); wait > 0 {
+		time.Sleep(wait)
+	}
+	for {
+		if err := checkHelper(); err != nil {
+			return err
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return fmt.Errorf("timeout waiting %s for Edge CDP at %s", startTimeout, b.cdpURL)
+			return timeoutErr
 		}
-		if isCDPReadyWithin(b.cdpURL, clampDuration(probeTimeout, remaining)) {
+		if isCDPReadyWithin(b.cdpURL, min(probeTimeout, remaining)) {
 			return nil
 		}
-		if helperDone != nil {
-			select {
-			case err := <-helperDone:
-				helperDone = nil
-				if err != nil {
-					return fmt.Errorf("helper exited before CDP became ready: %v", err)
-				}
-			default:
-			}
+		if err := checkHelper(); err != nil {
+			return err
 		}
 		remaining = time.Until(deadline)
 		if remaining <= 0 {
-			return fmt.Errorf("timeout waiting %s for Edge CDP at %s", startTimeout, b.cdpURL)
+			return timeoutErr
 		}
-		time.Sleep(clampDuration(pollInterval, remaining))
+		time.Sleep(min(pollInterval, remaining))
 	}
 }
 
 func (b *bridge) ensureBrowserLocked() error {
 	deadline := time.Now().Add(startTimeout)
-	if isCDPReadyWithin(b.cdpURL, clampDuration(probeTimeout, time.Until(deadline))) {
+	if isCDPReadyWithin(b.cdpURL, min(probeTimeout, time.Until(deadline))) {
 		return nil
 	}
 	return b.launchAndWaitLocked(deadline)
@@ -369,7 +340,7 @@ func (b *bridge) ensureBrowser() error {
 func (b *bridge) stopBrowser() error {
 	deadline := time.Now().Add(stopTimeout)
 	if _, err := os.Stat(b.winExe); err != nil {
-		if !isCDPReadyWithin(b.cdpURL, clampDuration(probeTimeout, time.Until(deadline))) {
+		if !isCDPReadyWithin(b.cdpURL, min(probeTimeout, time.Until(deadline))) {
 			return nil
 		}
 		return fmt.Errorf("Windows helper %s not found: %w", b.winExe, err)
@@ -384,58 +355,60 @@ func (b *bridge) stopBrowser() error {
 		}
 		return fmt.Errorf("helper stop failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
+	timeoutErr := fmt.Errorf("browser still reachable at %s after %s stop timeout", b.cdpURL, stopTimeout)
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return fmt.Errorf("browser still reachable at %s after %s stop timeout", b.cdpURL, stopTimeout)
+			return timeoutErr
 		}
-		if !isCDPReadyWithin(b.cdpURL, clampDuration(probeTimeout, remaining)) {
+		if !isCDPReadyWithin(b.cdpURL, min(probeTimeout, remaining)) {
 			return nil
 		}
 		remaining = time.Until(deadline)
 		if remaining <= 0 {
-			return fmt.Errorf("browser still reachable at %s after %s stop timeout", b.cdpURL, stopTimeout)
+			return timeoutErr
 		}
-		time.Sleep(clampDuration(pollInterval, remaining))
+		time.Sleep(min(pollInterval, remaining))
 	}
 }
 
-func (b *bridge) statusText() string {
-	running := isCDPReady(b.cdpURL)
-	res := map[string]any{"running": running, "cdpUrl": b.cdpURL}
-	line, _ := json.Marshal(res)
+func (b *bridge) statusJSON(running bool) string {
+	line, _ := json.Marshal(map[string]any{"running": running, "cdpUrl": b.cdpURL})
 	return string(line)
 }
 
+func (b *bridge) statusText() string {
+	return b.statusJSON(isCDPReady(b.cdpURL))
+}
+
 func (b *bridge) handleLifecycleCall(id json.RawMessage, name string) {
-	switch name {
-	case lifecycleStatus:
+	if name == lifecycleStatus {
 		b.respondToolResult(id, b.statusText(), false)
-	case lifecycleStart:
-		b.lifeMu.Lock()
-		err := b.ensureBrowserLocked()
-		b.lifeMu.Unlock()
-		if err != nil {
-			b.respondToolResult(id, fmt.Sprintf("Failed to start browser: %v", err), true)
-			return
-		}
-		b.respondToolResult(id, b.statusText(), false)
-	case lifecycleStop:
-		b.lifeMu.Lock()
-		err := b.stopBrowser()
-		b.lifeMu.Unlock()
-		if err != nil {
-			b.respondToolResult(id, fmt.Sprintf("Failed to stop browser: %v", err), true)
-			return
-		}
-		b.respondToolResult(id, b.statusText(), false)
+		return
 	}
+	b.lifeMu.Lock()
+	var err error
+	if name == lifecycleStart {
+		err = b.ensureBrowserLocked()
+	} else {
+		err = b.stopBrowser()
+	}
+	b.lifeMu.Unlock()
+	if err != nil {
+		verb := "start"
+		if name == lifecycleStop {
+			verb = "stop"
+		}
+		b.respondToolResult(id, fmt.Sprintf("Failed to %s browser: %v", verb, err), true)
+		return
+	}
+	b.respondToolResult(id, b.statusJSON(name == lifecycleStart), false)
 }
 
 func (b *bridge) handleClientLine(line []byte, child *childProcess) {
 	var msg rpcMessage
 	if err := json.Unmarshal(line, &msg); err == nil && msg.Method == "tools/call" {
-		var p toolParams
+		var p toolRef
 		if err := json.Unmarshal(msg.Params, &p); err == nil && isLifecycleTool(p.Name) {
 			if hasID(msg.ID) {
 				b.handleLifecycleCall(msg.ID, p.Name)
@@ -449,61 +422,54 @@ func (b *bridge) handleClientLine(line []byte, child *childProcess) {
 			return
 		}
 	}
-	if err := child.write(append(append([]byte{}, line...), '\n')); err != nil {
+	if err := child.writeLine(line); err != nil {
 		log.Printf("write to chrome-devtools-mcp: %v", err)
 	}
 }
 
-func (b *bridge) readClient(r io.Reader, child *childProcess) {
+func forEachLine(r io.Reader, fn func([]byte)) {
 	reader := bufio.NewReaderSize(r, 64*1024)
 	for {
 		line, err := reader.ReadBytes('\n')
 		if trimmed := bytes.TrimRight(line, "\r\n"); len(trimmed) > 0 {
-			b.handleClientLine(trimmed, child)
+			fn(trimmed)
 		}
 		if err != nil {
-			b.clientClosed.Store(true)
-			child.closeStdin()
 			return
 		}
 	}
 }
 
+func (b *bridge) readClient(r io.Reader, child *childProcess) {
+	forEachLine(r, func(line []byte) {
+		b.handleClientLine(line, child)
+	})
+	b.clientClosed.Store(true)
+	child.closeStdin()
+}
+
 func (b *bridge) readChildOutput(r io.Reader) {
-	reader := bufio.NewReaderSize(r, 64*1024)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if trimmed := bytes.TrimRight(line, "\r\n"); len(trimmed) > 0 {
-			if werr := b.writeLine(injectLifecycleTools(trimmed)); werr != nil {
-				log.Printf("write stdout: %v", werr)
-				return
-			}
+	forEachLine(r, func(line []byte) {
+		if err := b.writeLine(injectLifecycleTools(line)); err != nil {
+			log.Printf("write stdout: %v", err)
 		}
-		if err != nil {
-			return
-		}
-	}
+	})
 }
 
 type childProcess struct {
 	cmd     *exec.Cmd
 	in      io.WriteCloser
-	inMu    sync.Mutex
 	done    chan struct{}
 	exitErr error
 	once    sync.Once
 }
 
-func (c *childProcess) write(p []byte) error {
-	c.inMu.Lock()
-	defer c.inMu.Unlock()
-	_, err := c.in.Write(p)
+func (c *childProcess) writeLine(line []byte) error {
+	_, err := c.in.Write(append(line, '\n'))
 	return err
 }
 
 func (c *childProcess) closeStdin() {
-	c.inMu.Lock()
-	defer c.inMu.Unlock()
 	_ = c.in.Close()
 }
 
@@ -523,7 +489,10 @@ func (c *childProcess) close() {
 			case <-time.After(time.Second):
 			}
 			_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
-			<-c.done
+			select {
+			case <-c.done:
+			case <-time.After(time.Second):
+			}
 		}
 	})
 }
@@ -558,10 +527,10 @@ func (b *bridge) startChild() (*childProcess, error) {
 		done: make(chan struct{}),
 	}
 	go func() {
+		b.readChildOutput(stdout)
 		cp.exitErr = cmd.Wait()
 		close(cp.done)
 	}()
-	go b.readChildOutput(stdout)
 	return cp, nil
 }
 

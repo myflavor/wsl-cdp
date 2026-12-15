@@ -14,9 +14,7 @@ func TestInjectLifecycleTools(t *testing.T) {
 		JSONRPC string `json:"jsonrpc"`
 		ID      int    `json:"id"`
 		Result  struct {
-			Tools []struct {
-				Name string `json:"name"`
-			} `json:"tools"`
+			Tools []toolRef `json:"tools"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(out, &msg); err != nil {

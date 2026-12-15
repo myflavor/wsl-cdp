@@ -83,20 +83,25 @@ func run() int {
 }
 
 func defaultEdgeExe() string {
-	candidates := []string{
-		filepath.Join(os.Getenv("ProgramFiles(x86)"), `Microsoft\Edge\Application\msedge.exe`),
-		filepath.Join(os.Getenv("ProgramFiles"), `Microsoft\Edge\Application\msedge.exe`),
-		filepath.Join(os.Getenv("LOCALAPPDATA"), `Microsoft\Edge\Application\msedge.exe`),
-	}
-	for _, c := range candidates {
-		if c == "" || c == `Microsoft\Edge\Application\msedge.exe` {
+	rel := filepath.Join("Microsoft", "Edge", "Application", "msedge.exe")
+	var first string
+	for _, env := range []string{"ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"} {
+		base := os.Getenv(env)
+		if base == "" {
 			continue
 		}
-		if _, err := os.Stat(c); err == nil {
-			return c
+		candidate := filepath.Join(base, rel)
+		if first == "" {
+			first = candidate
+		}
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
 		}
 	}
-	return candidates[0]
+	if first != "" {
+		return first
+	}
+	return rel
 }
 
 func serve(cfg config) error {
@@ -134,58 +139,29 @@ func serve(cfg config) error {
 		return fmt.Errorf("acquire lifecycle mutex: %w", err)
 	}
 
-	owned := false
 	var edgeDone chan struct{}
 	var edgeExitErr error
-
 	if !probeLocal(cfg.port) {
-		edgeArgs := []string{
-			"--remote-debugging-port=" + strconv.Itoa(cfg.port),
-			"--user-data-dir=" + cfg.dataDir,
-			"--no-first-run",
-			"--no-default-browser-check",
-			"about:blank",
-		}
-		edgeCmd := exec.Command(cfg.edgeExe, edgeArgs...)
-		edgeCmd.Dir = cfg.dataDir
-		if err := edgeCmd.Start(); err != nil {
-			lock.release()
-			return fmt.Errorf("start edge %s: %w", cfg.edgeExe, err)
-		}
-		owned = true
 		edgeDone = make(chan struct{})
-		go func() {
-			edgeExitErr = edgeCmd.Wait()
-			close(edgeDone)
-		}()
-		log.Printf("edge started (pid %d, port %d, data-dir %s)", edgeCmd.Process.Pid, cfg.port, cfg.dataDir)
-
-		deadline := time.Now().Add(8 * time.Second)
-		for !probeLocal(cfg.port) {
-			select {
-			case <-edgeDone:
-				lock.release()
-				return fmt.Errorf("edge exited before CDP became ready: %v", edgeExitErr)
-			default:
-			}
-			if time.Now().After(deadline) {
-				_ = killEdge(cfg)
-				lock.release()
-				return fmt.Errorf("timeout waiting for Edge CDP on 127.0.0.1:%d", cfg.port)
-			}
-			time.Sleep(100 * time.Millisecond)
+		err := launchOwnedEdge(cfg, edgeDone, &edgeExitErr)
+		lock.release()
+		if err != nil {
+			return err
+		}
+		if err := waitOwnedEdgeReady(cfg, edgeDone, &edgeExitErr); err != nil {
+			return err
 		}
 	} else {
+		lock.release()
 		log.Printf("edge already listening on 127.0.0.1:%d; forwarding only", cfg.port)
 	}
 
-	lock.release()
 	log.Printf("forwarding %s -> 127.0.0.1:%d", cfg.listen, cfg.port)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
-	if owned {
+	if edgeDone != nil {
 		select {
 		case <-edgeDone:
 			log.Printf("edge exited: %v", edgeExitErr)
@@ -213,6 +189,44 @@ func serve(cfg config) error {
 		}
 	}
 	log.Printf("stopped")
+	return nil
+}
+
+func launchOwnedEdge(cfg config, edgeDone chan struct{}, exitErr *error) error {
+	edgeArgs := []string{
+		"--remote-debugging-port=" + strconv.Itoa(cfg.port),
+		"--user-data-dir=" + cfg.dataDir,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"about:blank",
+	}
+	edgeCmd := exec.Command(cfg.edgeExe, edgeArgs...)
+	edgeCmd.Dir = cfg.dataDir
+	if err := edgeCmd.Start(); err != nil {
+		return fmt.Errorf("start edge %s: %w", cfg.edgeExe, err)
+	}
+	go func() {
+		*exitErr = edgeCmd.Wait()
+		close(edgeDone)
+	}()
+	log.Printf("edge started (pid %d, port %d, data-dir %s)", edgeCmd.Process.Pid, cfg.port, cfg.dataDir)
+	return nil
+}
+
+func waitOwnedEdgeReady(cfg config, edgeDone chan struct{}, exitErr *error) error {
+	deadline := time.Now().Add(7 * time.Second)
+	for !probeLocal(cfg.port) {
+		select {
+		case <-edgeDone:
+			return fmt.Errorf("edge exited before CDP became ready: %v", *exitErr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = killEdge(cfg)
+			return fmt.Errorf("timeout waiting for Edge CDP on 127.0.0.1:%d", cfg.port)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	return nil
 }
 
@@ -252,12 +266,13 @@ func findWSLIP() (string, error) {
 	return "", errors.New("no WSL vEthernet adapter found")
 }
 
+var localProbeClient = &http.Client{
+	Timeout:   250 * time.Millisecond,
+	Transport: &http.Transport{DisableKeepAlives: true},
+}
+
 func probeLocal(port int) bool {
-	client := http.Client{
-		Timeout:   250 * time.Millisecond,
-		Transport: &http.Transport{DisableKeepAlives: true},
-	}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/json/version", port))
+	resp, err := localProbeClient.Get(fmt.Sprintf("http://127.0.0.1:%d/json/version", port))
 	if err != nil {
 		return false
 	}
@@ -337,7 +352,6 @@ func (m *winMutex) release() {
 }
 
 type forwarder struct {
-	listenAddr string
 	targetAddr string
 
 	ln     net.Listener
@@ -353,7 +367,6 @@ func newForwarder(listenAddr, targetAddr string) (*forwarder, error) {
 		return nil, err
 	}
 	return &forwarder{
-		listenAddr: listenAddr,
 		targetAddr: targetAddr,
 		ln:         ln,
 		conns:      make(map[net.Conn]struct{}),

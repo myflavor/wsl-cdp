@@ -7,7 +7,7 @@
 set -e
 
 REPO="myflavor/wsl-cdp"
-BIN_DIR="${HOME:-$(eval echo ~$(id -un))}/.local/bin"
+BIN_DIR="${HOME:?HOME is not set}/.local/bin"
 
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m)
@@ -37,8 +37,9 @@ for target in "$LINUX_TARGET" "$WIN_TARGET"; do
     fi
 done
 
-TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGE_LINUX="$LINUX_TARGET.new.$$"
+STAGE_WIN="$WIN_TARGET.new.$$"
+trap 'rm -f "$STAGE_LINUX" "$STAGE_WIN"' EXIT
 
 download() {
     local asset="$1"
@@ -52,34 +53,27 @@ download() {
         echo "Error: downloaded file is empty: $asset"
         exit 1
     fi
+    chmod +x "$dest"
 }
 
-download "wsl-cdp-linux-amd64" "$TMP_DIR/wsl-cdp-linux"
-download "wsl-cdp-windows-amd64.exe" "$TMP_DIR/wsl-cdp-win.exe"
-chmod +x "$TMP_DIR/wsl-cdp-linux" "$TMP_DIR/wsl-cdp-win.exe"
+download "wsl-cdp-linux-amd64" "$STAGE_LINUX"
+download "wsl-cdp-windows-amd64.exe" "$STAGE_WIN"
 
-install_bin() {
-    local src="$1"
-    local target="$2"
-    local staged="$target.new.$$"
-    cp -f "$src" "$staged" || { rm -f "$staged"; echo "Error: failed to stage $target"; exit 1; }
-    chmod +x "$staged"
-    mv -f "$staged" "$target" || { rm -f "$staged"; echo "Error: failed to install $target"; exit 1; }
+mv -f "$STAGE_LINUX" "$LINUX_TARGET"
+mv -f "$STAGE_WIN" "$WIN_TARGET"
+
+cat <<EOF
+
+Installed:
+  $LINUX_TARGET
+  $WIN_TARGET
+
+Example .mcp.json:
+{
+  "mcpServers": {
+    "wsl-cdp": {
+      "command": "$LINUX_TARGET"
+    }
+  }
 }
-
-install_bin "$TMP_DIR/wsl-cdp-linux" "$LINUX_TARGET"
-install_bin "$TMP_DIR/wsl-cdp-win.exe" "$WIN_TARGET"
-
-echo ""
-echo "Installed:"
-echo "  $LINUX_TARGET"
-echo "  $WIN_TARGET"
-echo ""
-echo "Example .mcp.json:"
-echo '  {'
-echo '    "mcpServers": {'
-echo '      "wsl-cdp": {'
-echo "        \"command\": \"$LINUX_TARGET\""
-echo '      }'
-echo '    }'
-echo '  }'
+EOF
