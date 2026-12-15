@@ -160,7 +160,7 @@ func serve(cfg config) error {
 		}()
 		log.Printf("edge started (pid %d, port %d, data-dir %s)", edgeCmd.Process.Pid, cfg.port, cfg.dataDir)
 
-		deadline := time.Now().Add(25 * time.Second)
+		deadline := time.Now().Add(10 * time.Second)
 		for !probeLocal(cfg.port) {
 			select {
 			case <-edgeDone:
@@ -173,7 +173,7 @@ func serve(cfg config) error {
 				lock.release()
 				return fmt.Errorf("timeout waiting for Edge CDP on 127.0.0.1:%d", cfg.port)
 			}
-			time.Sleep(200 * time.Millisecond)
+			time.Sleep(250 * time.Millisecond)
 		}
 	} else {
 		log.Printf("edge already listening on 127.0.0.1:%d; forwarding only", cfg.port)
@@ -254,7 +254,7 @@ func findWSLIP() (string, error) {
 
 func probeLocal(port int) bool {
 	client := http.Client{
-		Timeout:   400 * time.Millisecond,
+		Timeout:   250 * time.Millisecond,
 		Transport: &http.Transport{DisableKeepAlives: true},
 	}
 	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/json/version", port))
@@ -276,24 +276,16 @@ func stop(cfg config) error {
 }
 
 func killEdge(cfg config) error {
-	script := strings.Join([]string{
-		`$dir = $env:WSL_CDP_DATA_DIR;`,
-		`Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" |`,
-		`Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($dir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |`,
-		`ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
-	}, " ")
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
-	cmd.Env = append(os.Environ(), "WSL_CDP_DATA_DIR="+cfg.dataDir)
-	cmd.Dir = os.Getenv("USERPROFILE")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("stop edge: %v: %s", err, strings.TrimSpace(string(out)))
+	matched, err := terminateEdgeProcesses(cfg.dataDir)
+	if err != nil {
+		return fmt.Errorf("enumerate msedge processes: %w", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for probeLocal(cfg.port) {
 		if time.Now().After(deadline) {
-			return errors.New("edge still listening after stop")
+			return fmt.Errorf("edge still listening after stop (matched %d processes)", matched)
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	return nil
 }

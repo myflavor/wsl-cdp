@@ -40,6 +40,13 @@ type toolName struct {
 }
 
 const (
+	probeTimeout = 250 * time.Millisecond
+	pollInterval = 250 * time.Millisecond
+	startTimeout = 10 * time.Second
+	stopTimeout  = 6 * time.Second
+)
+
+const (
 	lifecycleStatus = "browser_status"
 	lifecycleStart  = "browser_start"
 	lifecycleStop   = "browser_stop"
@@ -214,7 +221,7 @@ func parseGatewayRoutes(r io.Reader) (string, error) {
 
 func probeClient() *http.Client {
 	return &http.Client{
-		Timeout:   500 * time.Millisecond,
+		Timeout:   probeTimeout,
 		Transport: &http.Transport{DisableKeepAlives: true},
 	}
 }
@@ -291,18 +298,29 @@ func (b *bridge) launchAndWaitLocked() error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("launch helper: %w", err)
 	}
+	helperDone := make(chan error, 1)
 	go func() {
-		_ = cmd.Wait()
+		helperDone <- cmd.Wait()
 	}()
-	deadline := time.Now().Add(25 * time.Second)
+	deadline := time.Now().Add(startTimeout)
 	for {
 		if isCDPReady(b.cdpURL) {
 			return nil
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timeout waiting for Edge CDP at %s", b.cdpURL)
+		if helperDone != nil {
+			select {
+			case err := <-helperDone:
+				helperDone = nil
+				if err != nil {
+					return fmt.Errorf("helper exited before CDP became ready: %v", err)
+				}
+			default:
+			}
 		}
-		time.Sleep(200 * time.Millisecond)
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timeout waiting %s for Edge CDP at %s", startTimeout, b.cdpURL)
+		}
+		time.Sleep(pollInterval)
 	}
 }
 
@@ -327,12 +345,12 @@ func (b *bridge) stopBrowser() error {
 	if err != nil {
 		return fmt.Errorf("helper stop failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	deadline := time.Now().Add(6 * time.Second)
+	deadline := time.Now().Add(stopTimeout)
 	for isCDPReady(b.cdpURL) {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("browser still reachable at %s after stop", b.cdpURL)
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(pollInterval)
 	}
 	return nil
 }
