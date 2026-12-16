@@ -72,7 +72,7 @@ Example .mcp.json:
 {
   "mcpServers": {
     "wsl-cdp": {
-      "command": "$LINUX_TARGET"
+      "command": "wsl-cdp-linux"
     }
   }
 }

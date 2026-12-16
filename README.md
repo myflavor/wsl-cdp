@@ -55,13 +55,13 @@ curl -sSL https://raw.githubusercontent.com/myflavor/wsl-cdp/main/scripts/instal
 {
   "mcpServers": {
     "wsl-cdp": {
-      "command": "/home/xin/.local/bin/wsl-cdp-linux"
+      "command": "wsl-cdp-linux"
     }
   }
 }
 ```
 
-请把 `/home/xin` 替换成你的 Linux 用户名（MCP 配置不会展开 `~` 或环境变量）。
+`wsl-cdp-linux` 通过 `PATH` 查找；如果客户端启动环境不包含 `~/.local/bin`，把 `command` 改成绝对路径 `/home/<user>/.local/bin/wsl-cdp-linux` 即可。
 
 ## 工具行为
 
